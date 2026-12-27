@@ -1,0 +1,323 @@
+name: Build diives-test-kernel (LH8n 6.6)
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - 'analysis/**'
+      - 'README.md'
+      - '**.md'
+  workflow_dispatch:
+    inputs:
+      clean_build:
+        description: 'Clear cached KERNEL_OBJ before building'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CLANG_VER: clang-r510928
+
+jobs:
+  build:
+    name: Build arm64 GKI 6.6 + Modules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository (shallow)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Notify Telegram build started
+        continue-on-error: true
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          REF_NAME: ${{ github.ref_name }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          echo "BUILD_START=$(date +%s)" >> "$GITHUB_ENV"
+          if [ -z "$TG_TOKEN" ] || [ -z "$CHAT_ID" ]; then
+            echo "TG_TOKEN/CHAT_ID secrets not set, skipping Telegram notification"
+            exit 0
+          fi
+          esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+          sha=$(git log -1 --pretty='%h')
+          subj=$(git log -1 --pretty='%s' | esc)
+          msg=$(printf '🚀 <b>diives-test-kernel — build started</b>\n\n🌿 <b>Ref:</b> <code>%s</code>\n📝 <b>Commit:</b> <code>%s</code>\n💬 %s\n👤 <b>By:</b> %s\n🔗 <a href="%s">View run</a>' \
+            "$(printf '%s' "$REF_NAME" | esc)" "$sha" "$subj" \
+            "$(printf '%s' "$ACTOR" | esc)" "$RUN_URL")
+          curl -fsS -m 60 "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${CHAT_ID}" \
+            --data-urlencode "parse_mode=HTML" \
+            --data-urlencode "disable_web_page_preview=true" \
+            --data-urlencode "text=${msg}" >/dev/null
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison cpio curl flex kmod libelf-dev libssl-dev lz4 pigz python3 tar zstd
+
+      - name: Cache AOSP Clang & kernel-build-tools
+        id: cache-tools
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/lh8n-tools
+          key: lh8n-aosp-tools-${{ env.CLANG_VER }}-v2
+
+      - name: Download AOSP Clang, kernel-build-tools & mkbootimg (on cache miss)
+        if: steps.cache-tools.outputs.cache-hit != 'true'
+        run: |
+          set -o pipefail
+          TOOLS_DIR="${RUNNER_TEMP}/lh8n-tools"
+          mkdir -p "${TOOLS_DIR}/clang" "${TOOLS_DIR}/kbt" "${TOOLS_DIR}/mkbootimg"
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android15-release/${CLANG_VER}.tar.gz" \
+            | tar -xz -C "${TOOLS_DIR}/clang" &
+          PID_CLANG=$!
+          curl -fsSL "https://android.googlesource.com/kernel/prebuilts/build-tools/+archive/refs/heads/main-kernel-build-2024/linux-x86.tar.gz" \
+            | tar -xz -C "${TOOLS_DIR}/kbt" &
+          PID_KBT=$!
+          curl -fsSL "https://android.googlesource.com/platform/system/tools/mkbootimg/+archive/android15-release.tar.gz" \
+            | tar -xz -C "${TOOLS_DIR}/mkbootimg" &
+          PID_MKBOOT=$!
+          wait $PID_CLANG
+          wait $PID_KBT
+          wait $PID_MKBOOT
+          "${TOOLS_DIR}/clang/bin/clang" --version
+          "${TOOLS_DIR}/kbt/bin/pahole" --version
+          test -s "${TOOLS_DIR}/mkbootimg/mkbootimg.py"
+
+      - name: Cache KERNEL_OBJ (incremental Kbuild)
+        if: inputs.clean_build != true
+        uses: actions/cache@v4
+        with:
+          path: out/KERNEL_OBJ
+          key: lh8n-kobj-${{ hashFiles('device-modules/kernel/configs/*.config', 'kernel/Makefile', 'scripts/build_lh8n_ports.sh') }}
+          restore-keys: |
+            lh8n-kobj-
+
+      - name: Integrate KernelSU-Next
+        working-directory: kernel
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/v3.4.2/kernel/setup.sh" | bash -s v3.4.2
+
+      - name: Apply LH8n ports & build kernel, DTB/DTBO, and external modules
+        env:
+          CLANG: ${{ runner.temp }}/lh8n-tools/clang
+          KBT: ${{ runner.temp }}/lh8n-tools/kbt
+        run: |
+          export JOBS=$(nproc)
+          bash scripts/apply_lh8n_ports.sh
+          bash scripts/build_lh8n_ports.sh
+
+      - name: Package Image.gz, modules archive, and build summary
+        if: success()
+        run: |
+          mkdir -p out/dist
+          cp out/KERNEL_OBJ/arch/arm64/boot/Image out/dist/Image
+          pigz -9 -c out/dist/Image > out/dist/Image.gz
+          cp out/dtb/lh8n.dtb out/dist/lh8n.dtb
+          cp out/dtb/dtbo.img out/dist/dtbo.img
+          cp out/KERNEL_OBJ/.config out/dist/lh8n-6.6.config
+          cp out/KERNEL_OBJ/Module.symvers out/dist/Module.symvers
+          tar -I "zstd -T0 -19" -cf out/dist/modules.tar.zst -C out/modules .
+
+          {
+            echo "## diives-test-kernel Build Summary"
+            echo ""
+            echo "| Artifact | Size (bytes) | SHA256 |"
+            echo "| --- | ---: | --- |"
+            for f in Image Image.gz lh8n.dtb dtbo.img modules.tar.zst; do
+              sz=$(stat -c%s "out/dist/$f")
+              sum=$(sha256sum "out/dist/$f" | awk '{print $1}')
+              echo "| \`$f\` | $sz | \`$sum\` |"
+            done
+            echo ""
+            echo "- **Built modules:** $(ls -1 out/modules/*.ko | wc -l)"
+            echo "- **Kernel release:** $(cat out/KERNEL_OBJ/include/config/kernel.release)"
+          } | tee out/dist/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build flashable boot.img, vendor_boot.img, and dtbo.img
+        if: success()
+        run: |
+          set -o pipefail
+          export PATH="${RUNNER_TEMP}/lh8n-tools/clang/bin:$PATH"
+          MKBOOTIMG_DIR="${RUNNER_TEMP}/lh8n-tools/mkbootimg"
+          MKBOOTIMG="${MKBOOTIMG_DIR}/mkbootimg.py"
+          if [ ! -s "$MKBOOTIMG" ]; then
+            mkdir -p "$MKBOOTIMG_DIR"
+            curl -fsSL "https://android.googlesource.com/platform/system/tools/mkbootimg/+archive/android15-release.tar.gz" \
+              | tar -xz -C "$MKBOOTIMG_DIR"
+          fi
+          python3 scripts/build_flashable_images.py \
+            --mkbootimg "$MKBOOTIMG" \
+            --out out/flashable
+
+          # Build AnyKernel3 flashable zip (boot Image.gz + vendor_boot.img + dtbo.img)
+          sha=$(git log -1 --pretty='%h')
+          ak3_dir=$(mktemp -d)
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "$ak3_dir"
+          rm -rf "$ak3_dir/.git" "$ak3_dir/.github" "$ak3_dir/README.md" "$ak3_dir/ramdisk" "$ak3_dir/patch" "$ak3_dir/modules"
+          cp anykernel/anykernel.sh "$ak3_dir/anykernel.sh"
+          chmod 755 "$ak3_dir/anykernel.sh"
+          cp out/dist/Image.gz "$ak3_dir/Image.gz"
+          cp out/flashable/vendor_boot.img "$ak3_dir/vendor_boot.img"
+          cp out/flashable/dtbo.img "$ak3_dir/dtbo.img"
+          ak3_zip="$PWD/out/flashable/AnyKernel3-diives-test-kernel-${sha}.zip"
+          (cd "$ak3_dir" && zip -r9 "$ak3_zip" . -x '*.git*')
+          rm -rf "$ak3_dir"
+
+          {
+            echo ""
+            echo "### Flashable Images (\`flashable-images.zip\`)"
+            echo ""
+            echo "| Image | Size (bytes) | SHA256 |"
+            echo "| --- | ---: | --- |"
+            for f in boot.img vendor_boot.img dtbo.img "AnyKernel3-diives-test-kernel-${sha}.zip"; do
+              sz=$(stat -c%s "out/flashable/$f")
+              sum=$(sha256sum "out/flashable/$f" | awk '{print $1}')
+              echo "| \`$f\` | $sz | \`$sum\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build logs (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lh8n-6.6-build-logs
+          path: |
+            out/ports.log
+            out/logs/
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Upload kernel, DTB/DTBO, and modules
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lh8n-6.6-artifacts
+          path: out/dist/
+          retention-days: 14
+
+      - name: Upload flashable-images
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flashable-images
+          path: out/flashable/
+          retention-days: 14
+
+      - name: Notify Telegram build succeeded
+        if: success()
+        continue-on-error: true
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          REF_NAME: ${{ github.ref_name }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$TG_TOKEN" ] || [ -z "$CHAT_ID" ]; then
+            echo "TG_TOKEN/CHAT_ID secrets not set, skipping Telegram notification"
+            exit 0
+          fi
+          esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+          api="https://api.telegram.org/bot${TG_TOKEN}"
+          sha=$(git log -1 --pretty='%h')
+          subj=$(git log -1 --pretty='%s' | esc)
+          rel=$(cat out/KERNEL_OBJ/include/config/kernel.release 2>/dev/null || echo unknown)
+          if [ -n "$BUILD_START" ]; then
+            secs=$(( $(date +%s) - BUILD_START ))
+            dur=$(printf '%dm %02ds' $((secs / 60)) $((secs % 60)))
+          else
+            dur="unknown"
+          fi
+          files=""
+          for f in out/flashable/boot.img out/flashable/vendor_boot.img \
+                   out/flashable/dtbo.img out/dist/summary.md; do
+            [ -f "$f" ] || continue
+            files="${files}"$'\n'"• <code>$(basename "$f")</code> — $(du -h "$f" | cut -f1)"
+          done
+          msg=$(printf '✅ <b>diives-test-kernel — build succeeded</b>\n\n🌿 <b>Ref:</b> <code>%s</code>\n📝 <b>Commit:</b> <code>%s</code>\n💬 %s\n👤 <b>By:</b> %s\n📦 <b>Kernel:</b> <code>%s</code>\n⏱ <b>Duration:</b> %s\n🔗 <a href="%s">View run</a>\n\n📎 <b>Build outputs</b> (attached)%s' \
+            "$(printf '%s' "$REF_NAME" | esc)" "$sha" "$subj" \
+            "$(printf '%s' "$ACTOR" | esc)" \
+            "$(printf '%s' "$rel" | esc)" "$dur" "$RUN_URL" "$files")
+          curl -fsS -m 60 "$api/sendMessage" \
+            --data-urlencode "chat_id=${CHAT_ID}" \
+            --data-urlencode "parse_mode=HTML" \
+            --data-urlencode "disable_web_page_preview=true" \
+            --data-urlencode "text=${msg}" >/dev/null
+          for f in out/flashable/boot.img out/flashable/vendor_boot.img \
+                   out/flashable/dtbo.img out/dist/summary.md; do
+            [ -f "$f" ] || continue
+            cap=$(printf '📦 <code>%s</code> — %s • <code>%s</code>' \
+              "$(basename "$f" | esc)" "$(du -h "$f" | cut -f1)" "$sha")
+            curl -fsS -m 300 -F "chat_id=${CHAT_ID}" \
+              -F "parse_mode=HTML" \
+              -F "document=@${f}" -F "caption=${cap}" \
+              "$api/sendDocument" >/dev/null
+          done
+
+      - name: Notify Telegram build failed
+        if: failure()
+        continue-on-error: true
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          REF_NAME: ${{ github.ref_name }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$TG_TOKEN" ] || [ -z "$CHAT_ID" ]; then
+            echo "TG_TOKEN/CHAT_ID secrets not set, skipping Telegram notification"
+            exit 0
+          fi
+          esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+          api="https://api.telegram.org/bot${TG_TOKEN}"
+          sha=$(git log -1 --pretty='%h')
+          subj=$(git log -1 --pretty='%s' | esc)
+          if [ -n "$BUILD_START" ]; then
+            secs=$(( $(date +%s) - BUILD_START ))
+            dur=$(printf '%dm %02ds' $((secs / 60)) $((secs % 60)))
+          else
+            dur="unknown"
+          fi
+          msg=$(printf '❌ <b>diives-test-kernel — build FAILED</b>\n\n🌿 <b>Ref:</b> <code>%s</code>\n📝 <b>Commit:</b> <code>%s</code>\n💬 %s\n👤 <b>By:</b> %s\n⏱ <b>Duration:</b> %s\n🔗 <a href="%s">View run &amp; full logs</a>\n\n📎 <b>Failed logs</b> attached below.' \
+            "$(printf '%s' "$REF_NAME" | esc)" "$sha" "$subj" \
+            "$(printf '%s' "$ACTOR" | esc)" "$dur" "$RUN_URL")
+          curl -fsS -m 60 "$api/sendMessage" \
+            --data-urlencode "chat_id=${CHAT_ID}" \
+            --data-urlencode "parse_mode=HTML" \
+            --data-urlencode "disable_web_page_preview=true" \
+            --data-urlencode "text=${msg}" >/dev/null
+          logs=$(mktemp)
+          {
+            echo "diives-test-kernel build failed"
+            echo "run: ${RUN_URL}"
+            echo "commit: $(git log -1 --pretty='%h %s')"
+            echo
+            for f in out/ports.log out/logs/*.log out/logs/*.txt; do
+              [ -f "$f" ] || continue
+              echo "===== ${f} (tail) ====="
+              tail -c 100000 "$f"
+              echo
+            done
+          } > "$logs"
+          head -c 50000000 "$logs" > "${logs}.send"
+          mv "${logs}.send" "$logs"
+          curl -fsS -m 300 -F "chat_id=${CHAT_ID}" \
+            -F "document=@${logs};filename=failed-logs.txt" \
+            -F "caption=📎 <code>${sha}</code> failed build logs" \
+            -F "parse_mode=HTML" \
+            "$api/sendDocument" >/dev/null
+          rm -f "$logs"
