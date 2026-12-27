@@ -109,7 +109,7 @@ jobs:
       - name: Integrate KernelSU-Next
         working-directory: kernel
         run: |
-          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/v3.4.2/kernel/setup.sh" | bash -s v3.4.2
+          curl -fsSL --retry 5 --retry-delay 3 "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s next
 
       - name: Apply LH8n ports & build kernel, DTB/DTBO, and external modules
         env:
@@ -173,8 +173,11 @@ jobs:
           cp out/dist/Image.gz "$ak3_dir/Image.gz"
           cp out/flashable/vendor_boot.img "$ak3_dir/vendor_boot.img"
           cp out/flashable/dtbo.img "$ak3_dir/dtbo.img"
+          mkdir -p "$ak3_dir/vendor_overlay/lib/modules"
+          cp -a anykernel/vendor_overlay/. "$ak3_dir/vendor_overlay/"
+          cp -a out/flashable/vendor_modules/. "$ak3_dir/vendor_overlay/lib/modules/"
           ak3_zip="$PWD/out/flashable/AnyKernel3-diives-test-kernel-${sha}.zip"
-          (cd "$ak3_dir" && zip -r9 "$ak3_zip" . -x '*.git*')
+          (cd "$ak3_dir" && zip -ry9 "$ak3_zip" anykernel.sh META-INF . -x '*.git*')
           rm -rf "$ak3_dir"
 
           {
