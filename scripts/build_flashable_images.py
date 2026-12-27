@@ -98,6 +98,8 @@ PRESERVE = [
     'mtk_battery_manager.ko',
     'tran_common_class.ko',
     'hl7138.ko',
+    'reboot-mode.ko',
+    'syscon-reboot-mode.ko',
     'prop_ta_class.ko',
     'rfc_ta.ko',
     'pca_rfc_ta.ko',

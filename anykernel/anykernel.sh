@@ -38,6 +38,9 @@ if [ -d "$AKHOME/vendor_overlay" ]; then
     rm -rf "$MODDIR";
     mkdir -p "$MODDIR/system/vendor";
     cp -af "$AKHOME/vendor_overlay/." "$MODDIR/system/vendor/";
+    # busybox unzip extracts zip symlinks as plain text files; recreate module aliases as real symlinks
+    [ -f "$MODDIR/system/vendor/lib/modules/wlan_drv_gen4m_6833.ko" ] && ln -sf wlan_drv_gen4m_6833.ko "$MODDIR/system/vendor/lib/modules/wlan_drv_gen4m.ko";
+    [ -f "$MODDIR/system/vendor/lib/modules/fmradio_drv_mt6631_6635.ko" ] && ln -sf fmradio_drv_mt6631_6635.ko "$MODDIR/system/vendor/lib/modules/fmradio_drv_mt6631.ko";
 
     cat <<'MODEOF' > "$MODDIR/module.prop"
 id=diives-lh8n-vendor
@@ -52,6 +55,9 @@ MODEOF
 #!/system/bin/sh
 MODDIR=${0%/*}
 chcon -R u:object_r:vendor_file:s0 "$MODDIR/system/vendor" 2>/dev/null
+chcon -R u:object_r:vendor_configs_file:s0 "$MODDIR/system/vendor/etc" 2>/dev/null
+chcon u:object_r:same_process_hal_file:s0 "$MODDIR/system/vendor/lib/egl" "$MODDIR/system/vendor/lib64/egl" 2>/dev/null
+chcon u:object_r:vendor_hal_file:s0 "$MODDIR/system/vendor/lib/hw" "$MODDIR/system/vendor/lib64/hw" 2>/dev/null
 for f in \
   "$MODDIR/system/vendor/lib64/egl/libGLES_mali.so" \
   "$MODDIR/system/vendor/lib64/hw/vulkan.mali.so" \
