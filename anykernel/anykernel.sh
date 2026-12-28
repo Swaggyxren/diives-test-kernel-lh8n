@@ -38,9 +38,9 @@ if [ -d "$AKHOME/vendor_overlay" ]; then
     rm -rf "$MODDIR";
     mkdir -p "$MODDIR/system/vendor";
     cp -af "$AKHOME/vendor_overlay/." "$MODDIR/system/vendor/";
-    # busybox unzip extracts zip symlinks as plain text files; recreate module aliases as real symlinks
-    [ -f "$MODDIR/system/vendor/lib/modules/wlan_drv_gen4m_6833.ko" ] && ln -sf wlan_drv_gen4m_6833.ko "$MODDIR/system/vendor/lib/modules/wlan_drv_gen4m.ko";
-    [ -f "$MODDIR/system/vendor/lib/modules/fmradio_drv_mt6631_6635.ko" ] && ln -sf fmradio_drv_mt6631_6635.ko "$MODDIR/system/vendor/lib/modules/fmradio_drv_mt6631.ko";
+    # AOSP init's insmod uses O_NOFOLLOW and rejects symlinks; install module aliases as real files
+    [ -f "$MODDIR/system/vendor/lib/modules/wlan_drv_gen4m_6833.ko" ] && rm -f "$MODDIR/system/vendor/lib/modules/wlan_drv_gen4m.ko" && cp -f "$MODDIR/system/vendor/lib/modules/wlan_drv_gen4m_6833.ko" "$MODDIR/system/vendor/lib/modules/wlan_drv_gen4m.ko";
+    [ -f "$MODDIR/system/vendor/lib/modules/fmradio_drv_mt6631_6635.ko" ] && rm -f "$MODDIR/system/vendor/lib/modules/fmradio_drv_mt6631.ko" && cp -f "$MODDIR/system/vendor/lib/modules/fmradio_drv_mt6631_6635.ko" "$MODDIR/system/vendor/lib/modules/fmradio_drv_mt6631.ko";
 
     cat <<'MODEOF' > "$MODDIR/module.prop"
 id=diives-lh8n-vendor
